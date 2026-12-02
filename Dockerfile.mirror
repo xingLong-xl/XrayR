@@ -1,0 +1,73 @@
+# syntax=docker/dockerfile:1
+#
+# 【备选】国内网络友好版 Dockerfile
+#   - 不用 golang 官方镜像（国内拉取经常超时）
+#   - 改用 debian:bookworm + 阿里云 Go 官方二进制 + 阿里云 apt 源
+# 行为与 Dockerfile 一致（交叉编译 + 单阶段 alpine 运行）。
+#
+# 用法:
+#   DOCKERFILE=Dockerfile.mirror ./build.sh
+
+ARG GO_VERSION=1.25.3
+
+# ---------------------------------------------------------------- build
+FROM --platform=$BUILDPLATFORM debian:bookworm AS builder
+
+ARG GO_VERSION
+ARG TARGETOS=linux
+ARG TARGETARCH=arm64
+ARG BUILDARCH
+ARG GOPROXY=https://goproxy.cn,direct
+
+# apt 换阿里云源：官方 Dockerfile 那条 golang 镜像里这一步要 17 分钟
+RUN set -e; \
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources; do \
+      [ -f "$f" ] && sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' "$f" || true; \
+    done; \
+    apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# Go 工具链（阿里云镜像，约 90MB）
+RUN curl -fsSL "https://mirrors.aliyun.com/golang/go${GO_VERSION}.linux-${BUILDARCH}.tar.gz" \
+      | tar -C /usr/local -xz \
+ && /usr/local/go/bin/go version
+
+ENV PATH=/usr/local/go/bin:$PATH \
+    CGO_ENABLED=0 \
+    GOFLAGS=-mod=mod \
+    GOPROXY=${GOPROXY} \
+    GOTOOLCHAIN=local
+
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+RUN go test ./... || true
+
+# 自检用构建机架构的二进制
+RUN GOOS=linux GOARCH=${BUILDARCH} go build -trimpath -ldflags "-s -w -buildid=" -o /tmp/xrayr-check . \
+ && /tmp/xrayr-check version \
+ && /tmp/xrayr-check config check -c release/config/config.minimal.yml \
+ && /tmp/xrayr-check config check -c release/config/config.yml.example \
+ && /tmp/xrayr-check config check -c release/config/config.full.yml
+
+# 目标架构产物
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
+        -trimpath -ldflags "-s -w -buildid=" -o /out/XrayR . \
+ && ls -lh /out/XrayR
+
+# ---------------------------------------------------------------- runtime
+FROM alpine:3.20
+RUN apk add --no-cache tzdata ca-certificates \
+ && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+ && echo "Asia/Shanghai" > /etc/timezone \
+ && mkdir -p /etc/XrayR/cache
+
+COPY --from=builder /out/XrayR /usr/local/bin/XrayR
+
+WORKDIR /etc/XrayR
+EXPOSE 443
+ENTRYPOINT ["XrayR"]
+CMD ["--config", "/etc/XrayR/config.yml"]

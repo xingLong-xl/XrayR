@@ -1,0 +1,8 @@
+.git
+.github
+.gitignore
+docs
+mkdocs.yml
+*.md
+release/config/geoip.dat
+release/config/geosite.dat
